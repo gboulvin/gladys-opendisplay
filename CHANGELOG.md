@@ -10,6 +10,8 @@ the notes of the version's GitHub Release.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-08
+
 ### Added
 
 - First version of the OpenDisplay integration: one device per e-paper display, with its battery level, read through a local HTTP bridge.
@@ -20,4 +22,5 @@ the notes of the version's GitHub Release.
 
 - The demo devices, weather driver and demo scene entries of the template.
 
-[Unreleased]: https://github.com/gboulvin/gladys-opendisplay/commits/main
+[Unreleased]: https://github.com/gboulvin/gladys-opendisplay/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/gboulvin/gladys-opendisplay/releases/tag/v1.1.0
