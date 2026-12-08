@@ -12,6 +12,12 @@ the notes of the version's GitHub Release.
 
 ### Added
 
-- First version of the OpenDisplay integration, created from the Gladys JavaScript template.
+- First version of the OpenDisplay integration: one device per e-paper display, with its battery level, read through a local HTTP bridge.
+- `Battery low` scene trigger, `Send an image to a display` and `Refresh the displays` scene actions, `E-paper displays` dashboard widget.
+- Manifest texts and documentation in English, French, German and Spanish.
+
+### Removed
+
+- The demo devices, weather driver and demo scene entries of the template.
 
 [Unreleased]: https://github.com/gboulvin/gladys-opendisplay/commits/main
