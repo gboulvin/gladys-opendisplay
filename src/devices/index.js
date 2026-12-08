@@ -1,153 +1,160 @@
 // -----------------------------------------------------------------------------
-// Device registry.
+// OpenDisplay devices: one Gladys device per e-paper display the bridge sees.
 //
-// Add or remove device types here. Each device lives in its own file and
-// exposes the same shape:
-//   - key                        : short identifier (used in logs)
-//   - deviceExternalId(gladys)   : the device external_id (for dispatch)
-//   - buildDevice(gladys, config): the discovery payload sent to Gladys. Every
-//     feature carries `name`, `min`, `max`, `read_only` and `has_feedback`,
-//     even a text or image one (min: 0, max: 0): see switchDevice.js
-//   - onPoll(gladys, config)      (optional): periodic read, for a device
-//     published with a `poll_frequency` (see createPoller below)
-//   - onSetValue(gladys, {...})   (optional): run a user command
-//   - onGetImage(gladys, {...})   (optional): fresh camera capture, resolved
-//     as an `image/jpg;base64,...` string (cameras only)
-//   - startPush(gladys, config)   (optional): subscribe to a real-time stream
-//   - transport(gladys, config)   (optional): effective transport of the
-//     device, shown as a badge in Gladys. Either a plain string ('local' |
-//     'cloud' | 'unreachable') or an object `{ transport, degraded, message }`
-//     to also flag the "works, but not nominal" state (orange dot + tooltip)
-//   - identify(gladys, {...})     (optional): make the physical device signal
-//     itself (blink...), used by the `identify` manifest action
-//   - actions                     (optional): manifest action handlers, keyed
-//     by the action `key` declared in gladys-assistant-integration.json
-//   - sceneTriggers               (optional): keys of the manifest
-//     `scene_triggers` the device fires with `gladys.publishSceneEvent`
+// The displays live in `known` (refreshed from the bridge): discovery, polling,
+// the scene actions and the widget all read it. A device external_id is built
+// from the display's MAC address, never from its name.
 // -----------------------------------------------------------------------------
 
-import { DEVICE_POLL_FREQUENCIES } from '@gladysassistant/integration-sdk';
-import { weatherStation } from './weatherStation.js';
-import { switchDevice } from './switchDevice.js';
-import { light } from './light.js';
-import { plug } from './plug.js';
-import { motionSensor } from './motionSensor.js';
-import { camera } from './camera.js';
+import {
+  DEVICE_FEATURE_CATEGORIES,
+  DEVICE_FEATURE_TYPES,
+  DEVICE_FEATURE_UNITS,
+  DEVICE_POLL_FREQUENCIES,
+  createLogger,
+} from '@gladysassistant/integration-sdk';
+import { fetchImage, listDisplays, normalizeId, sendImage } from '../opendisplay.js';
 
-export const DEVICE_BLUEPRINTS = [weatherStation, switchDevice, light, plug, motionSensor, camera];
+const logger = createLogger({ name: 'displays' });
 
-// Every scene trigger key the devices fire: each one must be declared in the
-// manifest `scene_triggers` field, or the core answers 404 (see the tests).
-export const SCENE_TRIGGER_KEYS = DEVICE_BLUEPRINTS.flatMap((bp) => bp.sceneTriggers ?? []);
+export const DEVICE_TYPE = 'display';
+export const BATTERY_FEATURE = 'battery';
+export const BATTERY_LOW_TRIGGER = 'battery_low';
 
-/**
- * Build the discovery payload for Gladys (all devices).
- */
-export function buildDiscoveredDevices(gladys, config) {
-  return DEVICE_BLUEPRINTS.map((bp) => bp.buildDevice(gladys, config));
-}
+// Every scene trigger key the code fires: each must be declared in the
+// manifest `scene_triggers` (the tests check it, both ways).
+export const SCENE_TRIGGER_KEYS = [BATTERY_LOW_TRIGGER];
 
-/**
- * Find the blueprint that owns a given device, from its external_id
- * (used to route onPoll / onSetValue / onGetImage to the right device).
- */
-export function findBlueprintByDevice(gladys, device) {
-  return DEVICE_BLUEPRINTS.find((bp) => bp.deviceExternalId(gladys) === device.external_id);
-}
-
-// Gladys' poll ticks drift by a few milliseconds: a read due within the next
-// half-minute runs now, so a 300 s interval does not slip to 360 s.
+// Gladys' poll ticks drift by a few ms: a read due within the next half-minute
+// runs now, so a 300 s interval does not slip to 360 s.
 const POLL_TOLERANCE_MS = DEVICE_POLL_FREQUENCIES.EVERY_MINUTES / 2;
 
-/**
- * Create the `onPoll` dispatcher: route the poll to the owner blueprint, at
- * the refresh interval the user chose (`poll_frequency` config, in seconds).
- *
- * Gladys polls a device at a fixed pace, read once when the device is
- * created and at most once a minute (DEVICE_POLL_FREQUENCIES). The polled
- * devices declare that minute, and the slower interval of the config is
- * applied here by skipping the polls in between: the user can change it at
- * any time, without re-creating the devices.
- *
- * Resolves `true` when the device was read, `false` when the poll was
- * skipped. A read that throws is retried at the next poll.
- */
-export function createPoller() {
-  const lastReads = new Map();
-  return async function pollDevice(gladys, device, config) {
-    const blueprint = findBlueprintByDevice(gladys, device);
-    if (!blueprint || typeof blueprint.onPoll !== 'function') {
-      return false;
-    }
-    const now = Date.now();
-    const lastRead = lastReads.get(device.external_id);
-    if (
-      lastRead !== undefined &&
-      now - lastRead < config.poll_frequency * 1000 - POLL_TOLERANCE_MS
-    ) {
-      return false;
-    }
-    await blueprint.onPoll(gladys, config);
-    lastReads.set(device.external_id, now);
-    return true;
-  };
+/** @type {Map<string, ReturnType<import('../opendisplay.js').parseDisplay>>} */
+const known = new Map();
+// Displays currently under the threshold, so the trigger fires once per drop.
+const lowBattery = new Set();
+let lastRefresh;
+
+/** Forget everything (tests). */
+export function resetState() {
+  known.clear();
+  lowBattery.clear();
+  lastRefresh = undefined;
 }
 
-/**
- * Build the `publishTransports` payload: one entry per blueprint that reports
- * its effective transport (dual-channel devices). Devices with a single,
- * obvious channel simply do not implement `transport()`.
- *
- * A blueprint returns either a plain transport string, or an object
- * `{ transport, degraded, message }` when it needs to flag a degraded state
- * (SDK v0.7+): "it works, but not in the nominal mode" — e.g. local preferred
- * but refused, falling back to cloud. Entries WITHOUT `degraded` clear a
- * previously published degraded state, so nominal blueprints have nothing
- * special to do.
- */
-export function buildTransportEntries(gladys, config) {
-  return DEVICE_BLUEPRINTS.filter((bp) => typeof bp.transport === 'function').map((bp) => {
-    const reported = bp.transport(gladys, config);
-    const entry = typeof reported === 'string' ? { transport: reported } : reported;
-    return { external_id: bp.deviceExternalId(gladys), ...entry };
+export function knownDisplays() {
+  return [...known.values()];
+}
+
+export function deviceExternalId(gladys, displayId) {
+  return gladys.externalIds(DEVICE_TYPE, normalizeId(displayId)).device;
+}
+
+export function batteryFeatureId(gladys, displayId) {
+  return gladys.externalIds(DEVICE_TYPE, normalizeId(displayId)).feature(BATTERY_FEATURE);
+}
+
+/** Find the known display behind a Gladys device external_id. */
+export function findDisplay(gladys, externalId) {
+  return knownDisplays().find((display) => deviceExternalId(gladys, display.id) === externalId);
+}
+
+/** The discovery payload for Gladys: one device per known display. */
+export function buildDiscoveredDevices(gladys) {
+  return knownDisplays().map((display) => {
+    const ids = gladys.externalIds(DEVICE_TYPE, display.id);
+    return {
+      name: display.name,
+      external_id: ids.device,
+      // Gladys polls once a minute; the user's interval is applied in onPoll.
+      poll_frequency: DEVICE_POLL_FREQUENCIES.EVERY_MINUTES,
+      features: [
+        {
+          name: 'Battery',
+          external_id: ids.feature(BATTERY_FEATURE),
+          category: DEVICE_FEATURE_CATEGORIES.BATTERY,
+          type: DEVICE_FEATURE_TYPES.BATTERY.INTEGER,
+          unit: DEVICE_FEATURE_UNITS.PERCENT,
+          min: 0,
+          max: 100,
+          read_only: true,
+          has_feedback: false,
+          keep_history: true,
+        },
+      ],
+    };
   });
 }
 
 /**
- * Make a device signal itself (blink...) so the user can spot it among
- * identical hardware. Resolves `false` when the device has no way to.
- *
- * Written once, reached from three surfaces: the `identify` manifest action
- * (Configuration screen), the `identify_device` scene action (src/scenes.js)
- * and the button of the `demo_status` dashboard widget (src/widgets.js).
+ * Read the displays from the bridge, publish their battery levels and fire
+ * `battery_low` when a display drops under the threshold.
  */
-export async function signalDevice(gladys, externalId, config) {
-  const blueprint = findBlueprintByDevice(gladys, { external_id: externalId });
-  if (!blueprint || typeof blueprint.identify !== 'function') {
+export async function refreshDisplays(gladys, config) {
+  const displays = await listDisplays(config);
+  const seen = new Set();
+  const states = [];
+  for (const display of displays) {
+    seen.add(display.id);
+    known.set(display.id, display);
+    if (display.battery === null) {
+      continue;
+    }
+    states.push({
+      device_feature_external_id: batteryFeatureId(gladys, display.id),
+      state: display.battery,
+    });
+    if (display.battery < config.low_battery_threshold) {
+      if (!lowBattery.has(display.id)) {
+        lowBattery.add(display.id);
+        await gladys.publishSceneEvent(BATTERY_LOW_TRIGGER, {
+          device: deviceExternalId(gladys, display.id),
+          name: display.name,
+          battery: display.battery,
+        });
+      }
+    } else {
+      lowBattery.delete(display.id);
+    }
+  }
+  for (const id of [...known.keys()]) {
+    if (!seen.has(id)) {
+      known.delete(id);
+      lowBattery.delete(id);
+    }
+  }
+  if (states.length > 0) {
+    await gladys.publishStates(states);
+  }
+  lastRefresh = Date.now();
+  return displays.length;
+}
+
+/**
+ * `onPoll` handler: refresh at the interval the user chose, skipping the
+ * minute-paced polls in between. Resolves whether a read happened.
+ */
+export async function pollDisplays(gladys, config) {
+  if (
+    lastRefresh !== undefined &&
+    Date.now() - lastRefresh < config.poll_frequency * 1000 - POLL_TOLERANCE_MS
+  ) {
     return false;
   }
-  await blueprint.identify(gladys, { config });
+  await refreshDisplays(gladys, config);
   return true;
 }
 
 /**
- * Handler of the `identify` manifest action: make the chosen device signal
- * itself, and say so under the button.
- *
- * `externalId` comes from the action's dynamic select (`"source": "devices"`
- * in the manifest): the Configuration screen populates the options with the
- * integration's OWN created devices (label = device name, value =
- * external_id), so the user never copies an identifier by hand.
+ * Send the image behind `imageUrl` to the display of `externalId`.
+ * Resolves the display; throws when the display is unknown or a step fails.
  */
-export async function identifyDevice(gladys, externalId, config) {
-  if (!(await signalDevice(gladys, externalId, config))) {
-    return {
-      en: 'This device has no way to signal itself.',
-      fr: 'Cet appareil ne peut pas se signaler.',
-    };
+export async function sendImageToDisplay(gladys, externalId, imageUrl, config) {
+  const display = findDisplay(gladys, externalId);
+  if (!display) {
+    throw new Error(`Unknown display ${externalId}`);
   }
-  return {
-    en: 'Look around: the device is signalling itself.',
-    fr: "Regardez autour de vous : l'appareil se signale.",
-  };
+  logger.info(`Sending an image to ${display.id}`);
+  await sendImage(config, display.id, await fetchImage(imageUrl));
+  return display;
 }
